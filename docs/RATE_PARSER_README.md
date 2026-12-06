@@ -115,12 +115,17 @@ dairy-rate-parser/
 {
   "job_id": "cuid_from_nextjs",
   "dairy_id": 1,
-  "milk_type": "COW",
+  "milk_type": "AUTO",
   "method": "FAT_LR",
-  "file_url": "https://storage.example.com/charts/chart-101.pdf",
+  "file_urls": [
+    "https://storage.example.com/charts/rate1.jpeg",
+    "https://storage.example.com/charts/rate2.jpeg"
+  ],
   "webhook_url": "https://dairymate.app/api/rate-chart/webhook"
 }
 ```
+*Note: `milk_type` accepts `"AUTO"` (auto-splits combined Cow + Buffalo charts across pages), `"COW"`, or `"BUFFALO"`. `file_urls` accepts 1 or more ordered page images or a PDF URL.*
+
 * **Response (202 Accepted):**
 ```json
 {
@@ -139,51 +144,60 @@ dairy-rate-parser/
   "job_id": "cuid_from_nextjs",
   "dairy_id": 1,
   "status": "READY_FOR_REVIEW",
-  "extracted_data": {
-    "method": "FAT_LR",
-    "milk_type": "COW",
-    "fat_range": { "min": 3.0, "max": 10.0, "step": 0.1 },
-    "lr_range": { "min": 24.0, "max": 32.0, "step": 0.5 },
-    "grid": {
-      "3.0": { "24.0": 26.50, "24.5": 27.10, "32.0": 34.00 },
-      "3.1": { "24.0": 26.80, "24.5": 27.40, "32.0": 34.40 }
-    },
-    "total_cells": 1280,
-    "confidence_score": 0.985,
-    "warnings": [
-      "1 cell had a price drop anomaly",
-      "1 cell had low OCR clarity (faint print)"
-    ],
-    "flagged_cells": [
-      {
-        "fat": 4.2,
-        "lr": 26.0,
-        "value": 85.20,
-        "suggested_value": 35.20,
-        "confidence": 0.96,
-        "reason": "Unusual price spike. Expected ~₹35.20 based on neighbors, but found ₹85.20 (likely 3 misread as 8)."
+  "method": "FAT_LR",
+  "axis_x": "LR",
+  "axis_y": "FAT",
+  "source_pages": 2,
+  "confidence_score": 0.985,
+  "sections": [
+    {
+      "milk_type": "COW",
+      "banner_text": "गाय के दूध हेतु दर रु 300 प्रति किलो ठोस पदार्थ",
+      "fat_range": { "min": 3.2, "max": 5.0, "step": 0.1 },
+      "x_values": [25, 26, 27, 28, 29, 30],
+      "grid": {
+        "3.2": { "25": 28.64, "26": 30.14, "27": 32.87, "28": 34.62, "29": 35.37, "30": 36.12 },
+        "3.3": { "25": 29.06, "26": 30.56, "27": 33.23, "28": 34.98, "29": 35.73, "30": 36.48 }
       },
-      {
-        "fat": 3.5,
-        "lr": 28.0,
-        "value": 29.10,
-        "suggested_value": null,
-        "confidence": 0.62,
-        "reason": "Low OCR clarity (faint print or scan shadow)."
-      }
-    ]
-  },
+      "flagged_cells": [
+        {
+          "page": 1,
+          "fat": 4.2,
+          "x": 27,
+          "value": 86.47,
+          "suggested_value": 36.47,
+          "confidence": 0.96,
+          "reason": "Unusual price spike. Expected ~₹36.47 based on neighbors, but found ₹86.47 (likely 3 misread as 8)."
+        }
+      ]
+    },
+    {
+      "milk_type": "BUFFALO",
+      "banner_text": "भैंस के दूध हेतु दर रुपये 820.00 प्रतिकिलो फैट",
+      "fat_range": { "min": 5.1, "max": 10.0, "step": 0.1 },
+      "x_values": [25, 26, 27, 28, 29, 30],
+      "grid": {
+        "5.1": { "25": 37.29, "26": 39.48, "27": 40.23, "28": 41.82, "29": 41.82, "30": 42.48 },
+        "7.3": { "25": 58.09, "26": 59.86, "27": 59.86, "28": 60.34, "29": 61.09, "30": 61.84 }
+      },
+      "flagged_cells": []
+    }
+  ],
+  "warnings": [
+    "1 cell had a price spike anomaly"
+  ],
   "error_message": null
 }
 ```
 
 ### 4.4 Validation Engine & Price Anomaly Detection (`validator.py`)
-To prevent costly financial errors, the microservice runs automated mathematical and business-rule validation across the entire extracted grid prior to dispatching the webhook:
+To prevent costly financial errors, the microservice runs automated mathematical and business-rule validation **independently per milk-type section** (`COW`, `BUFFALO`) prior to dispatching the webhook:
 
-1. **Rule 1: Monotonicity Check (Non-Decreasing Rates)**
-   - As Fat increases (with constant LR/SNF), milk price must **increase or stay flat** ($\text{Rate}_{f+1, lr} \ge \text{Rate}_{f, lr}$).
-   - As LR/SNF increases (with constant Fat), milk price must **increase or stay flat** ($\text{Rate}_{f, lr+1} \ge \text{Rate}_{f, lr}$).
-   - Any price drop is instantly flagged as an anomaly.
+1. **Rule 1: Per-Section Monotonicity Check (Non-Decreasing Rates)**
+   - Within the same milk type, as Fat increases (with constant LR/SNF), milk price must **increase or stay flat** ($\text{Rate}_{f+1, x} \ge \text{Rate}_{f, x}$).
+   - Within the same milk type, as LR/SNF increases (with constant Fat), milk price must **increase or stay flat** ($\text{Rate}_{f, x+1} \ge \text{Rate}_{f, x}$).
+   - Evaluating sections separately prevents false positives across Cow $\rightarrow$ Buffalo formula transitions (e.g. Fat `5.0` $\rightarrow$ `5.1`).
+   - Any price drop within a section is instantly flagged as an anomaly.
 
 2. **Rule 2: Sudden Spike / Delta ($\Delta$) Check**
    - Adjacent step increments follow predictable differentials (typically +₹0.20 to +₹0.40 per 0.1 Fat).

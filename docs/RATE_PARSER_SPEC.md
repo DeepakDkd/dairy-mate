@@ -107,24 +107,25 @@ Document processing takes 15–40 seconds depending on whether it is a digital P
 
 ```
 [Dairy Owner]
-     │ 1. Uploads File (PDF/Image) + selects Cow/Buffalo & Fat×LR / Fat×SNF
+     │ 1. Uploads File(s) (1+ Images or PDF) + selects Fat×LR / Fat×SNF & Milk Type (AUTO / COW / BUFFALO)
      ▼
 [Next.js API]
      │ 2. Creates `RateChartJob` in PostgreSQL (Status: QUEUED)
-     │ 3. Dispatches job to Python FastAPI (/api/v1/parse) with webhook URL & job_token
+     │ 3. Dispatches job to Python FastAPI (/api/v1/parse) with `file_urls[]`, webhook URL & job_token
      ▼
 [FastAPI Service]
      │ 4. Responds immediately (202 Accepted: {job_id, status: "QUEUED"})
-     │ 5. Executes background worker:
+     │ 5. Executes background worker across all pages:
      │      ├─ If Digital PDF: `pdfplumber` extracts tables & text matrices directly (instant & 100% accurate)
-     │      └─ If Scanned/Image: `PaddleOCR` detects cell bounding boxes & reconstructs 2D grid
-     │ 6. Validates matrix integrity (Fat step, LR/SNF step, range checks)
-     │ 7. POSTs completed result to Next.js Webhook:
-     │      `POST /api/rate-chart/webhook` with signed JWT/Secret + parsed JSON grid
+     │      └─ If Scanned/Images: OpenCV deskews & detects bordered grid cells (ignoring header/footer noise),
+     │         detects mid-table Cow/Buffalo banner rows, extracts cell text via `PaddleOCR`, and stitches pages
+     │ 6. Validates matrix integrity per milk-type section independently (Fat step, LR/SNF step, monotonicity)
+     │ 7. POSTs completed sectioned result to Next.js Webhook:
+     │      `POST /api/rate-chart/webhook` with signed JWT/Secret + `sections[]` JSON payload
      ▼
 [Next.js App & UI]
      │ 8. Webhook endpoint updates `RateChartJob` status to READY_FOR_REVIEW
-     │ 9. Real-time UI updates (via SSE or status refresh) showing interactive preview grid
+     │ 9. Real-time UI updates (via SSE or status refresh) showing interactive preview grid per section
      ▼
 [Owner Approval]
      │ 10. Dairy owner inspects rate table & clicks "Apply Rate Chart"
@@ -132,11 +133,11 @@ Document processing takes 15–40 seconds depending on whether it is a digital P
 ```
 
 ### 3.4 Price Anomaly Detection & Human-in-the-Loop Review
-To guarantee zero financial errors in farmer milk payouts, the validator (`validator.py`) inspects the reconstructed matrix against business rules before notifying Next.js:
-1. **Monotonicity Enforcement:** Prices must never decrease as Fat or LR/SNF values increase ($\text{Rate}_{f+1, lr} \ge \text{Rate}_{f, lr}$).
-2. **Delta ($\Delta$) Step Sanity:** Sudden rate spikes (> 3× average step increment) are flagged.
-3. **4-Neighbor Cross Check:** Compares each cell to its Left, Right, Above, and Below values. If $| \text{Value} - \text{Neighbor Average} | > \text{Threshold}$ (e.g. ₹2.00), it flags the cell with a calculated `suggested_value` (e.g. detecting ₹85.20 where ₹35.20 was expected).
-4. **Interactive UI Review (Next.js):** Flagged cells glow with amber/red warnings in an editable spreadsheet-like grid. Dairy admins review, inline-edit, or accept suggested values before applying rates.
+To guarantee zero financial errors in farmer milk payouts, the validator (`validator.py`) inspects each reconstructed milk-type section (`COW`, `BUFFALO`) **independently** before notifying Next.js:
+1. **Per-Section Monotonicity Enforcement:** Prices must never decrease as Fat or LR/SNF values increase ($\text{Rate}_{f+1, x} \ge \text{Rate}_{f, x}$ and $\text{Rate}_{f, x+1} \ge \text{Rate}_{f, x}$) *within the same milk type*. Combined charts (e.g., Cow 3.2–5.0 switching to Buffalo 5.1–10.0) are split first so formula changes at the Cow→Buffalo boundary are never falsely flagged.
+2. **Delta ($\Delta$) Step Sanity & Continuity:** Missing Fat steps (including across page breaks) or sudden rate spikes (> 3× average step increment) are flagged.
+3. **4-Neighbor Cross Check:** Compares each cell to its Left, Right, Above, and Below values within the same section. If $| \text{Value} - \text{Neighbor Average} | > \text{Threshold}$ (e.g. ₹2.00), it flags the cell with a calculated `suggested_value` and `page` number (e.g. detecting ₹85.20 where ₹35.20 was expected).
+4. **Interactive UI Review (Next.js):** Flagged cells glow with amber/red warnings in an editable spreadsheet-like grid, pointing to the exact source `page` and cell. Dairy admins review, inline-edit, or accept suggested values before applying rates.
 
 ---
 
@@ -267,10 +268,11 @@ Render offers a generous free tier for web services with specific characteristic
 ## 7. Confirmed Decisions & Readiness Checklist
 - [x] **Architecture:** Decoupled multi-repo setup (`dairy-mate` on Vercel + independent `dairy-rate-parser` repo on Render).
 - [x] **Multi-Tenancy:** Isolated per `dairyId` with versioned `RateChart` records.
-- [x] **Dual Standard:** Toggle in Dairy settings for `Fat × LR` or `Fat × SNF`.
+- [x] **Multi-Image & Combined Chart Support:** Accepts `file_urls[]` (1+ photos or multi-page PDF) and `milk_type: "AUTO" | "COW" | "BUFFALO"`, stitching pages and auto-splitting mid-table Cow/Buffalo banners into `sections[]`.
+- [x] **Dual Standard:** Toggle in Dairy settings for `Fat × LR` or `Fat × SNF` (dynamic `x_values` per chart).
 - [x] **Extraction Engine (Zero API Cost):** 
   - `pdfplumber` for digital PDFs (exact tabular geometry & cell values).
-  - `PaddleOCR` (PP-OCRv4) for scanned printouts and phone pictures.
-- [x] **Job Delivery:** Asynchronous processing with Webhook callback (`POST /api/rate-chart/webhook`).
+  - OpenCV bordered-grid cell cropping + `PaddleOCR` (PP-OCRv4) for scanned printouts and phone pictures.
+- [x] **Job Delivery:** Asynchronous processing with sectioned Webhook callback (`POST /api/rate-chart/webhook`).
 - [x] **Deployment:** Render Free Tier with silent health warmup & lightweight memory profile.
 - [ ] **Implementation Phase:** Ready to begin when user gives approval.
